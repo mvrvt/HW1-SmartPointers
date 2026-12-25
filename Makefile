@@ -13,3 +13,6 @@ run:
 
 tests:
 	./build/unit_tests
+
+clean:
+	rm -rf build
