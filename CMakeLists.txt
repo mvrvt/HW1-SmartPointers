@@ -59,6 +59,7 @@ add_executable(unit_tests
     tests/tests_array_sequence.cpp
     tests/tests_unq_ptr.cpp
     tests/tests_shrd_ptr.cpp
+    tests/tests_weak_ptr.cpp
     tests/tests_ms_ptr.cpp
     tests/tests_memory_span.cpp
 )

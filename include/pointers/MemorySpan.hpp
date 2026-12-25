@@ -30,7 +30,6 @@ public:
 
     ~MemorySpan() noexcept = default;
 
-    // Копирование запрещено: MemorySpan - единственный владелец своих элементов, как и UnqPtr
     MemorySpan(const MemorySpan&) = delete;
     MemorySpan& operator=(const MemorySpan&) = delete;
 

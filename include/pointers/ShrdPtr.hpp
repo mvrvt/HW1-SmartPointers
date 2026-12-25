@@ -8,8 +8,37 @@
 
 #include "UnqPtr.hpp"
 
+template <typename T>
+class WeakPtr;
+
+namespace shrd_ptr_detail {
+
+struct ControlBlock {
+    unsigned long strong_count = 1;
+
+    unsigned weak_count = 1;
+};
+
+inline void RemoveWeakRef(ControlBlock* control) noexcept {
+    if (--control->weak_count == 0)
+        delete control;
+}
+
+template <typename T>
+void RemoveStrongRef(ControlBlock* control, typename UnqPtr<T>::Pointer ptr) noexcept {
+    if (control == nullptr || --control->strong_count != 0)
+        return;
+
+    {
+        UnqPtr<T> owner(ptr);
+    }
+    RemoveWeakRef(control);
+}
+
+} // namespace shrd_ptr_detail
+
 // ========== ShrdPtr<T> - разделяемое владение одиночным объектом ==========
-// Все копии, указывающие на один объект, делят один счётчик ссылок (std::size_t в куче).
+// Все владельцы и наблюдатели одного объекта используют общий блок управления.
 template <typename T>
 class ShrdPtr {
 public:
@@ -17,39 +46,39 @@ public:
     using Pointer = T*;
 
     ShrdPtr() noexcept = default;
-    ShrdPtr(std::nullptr_t) noexcept : ptr_(nullptr), ref_count_(nullptr) {}
+    ShrdPtr(std::nullptr_t) noexcept : ptr_(nullptr), control_(nullptr) {}
 
     // Забираем объект у UnqPtr (подходит и UnqPtr<Derived> для ShrdPtr<Base>).
-    // Сначала выделяем счётчик и только потом забираем объект: если new бросит
+    // Сначала выделяем блок управления и только потом забираем объект: если new бросит
     // std::bad_alloc, объект останется в owner и не потеряется.
     template <typename U>
     requires std::convertible_to<U*, T*> && SafeUpcast<U, T>
-    ShrdPtr(UnqPtr<U>&& owner) : ptr_(nullptr), ref_count_(nullptr) {
+    ShrdPtr(UnqPtr<U>&& owner) : ptr_(nullptr), control_(nullptr) {
         if (!owner)
             return;
-        ref_count_ = new std::size_t(1);
+        control_ = new shrd_ptr_detail::ControlBlock;
         ptr_ = owner.Release();
     }
 
     // Из сырого указателя: сначала отдаём его временному UnqPtr,
-    // дальше сработает конструктор выше. Если new для счётчика бросит,
+    // дальше сработает конструктор выше. Если выделение блока управления бросит исключение,
     // временный UnqPtr удалит объект - утечки нет.
     template <typename U>
     requires std::convertible_to<U*, T*> && SafeUpcast<U, T>
     explicit ShrdPtr(U* ptr) : ShrdPtr(UnqPtr<U>(ptr)) {}
 
-    ShrdPtr(const ShrdPtr& other) noexcept : ptr_(other.ptr_), ref_count_(other.ref_count_) {
+    ShrdPtr(const ShrdPtr& other) noexcept : ptr_(other.ptr_), control_(other.control_) {
         AddRef();
     }
 
     ShrdPtr(ShrdPtr&& other) noexcept
         : ptr_(std::exchange(other.ptr_, nullptr)),
-          ref_count_(std::exchange(other.ref_count_, nullptr)) {}
+          control_(std::exchange(other.control_, nullptr)) {}
 
     // Подтипизация: ShrdPtr<Derived> -> ShrdPtr<Base>, ShrdPtr<T> -> ShrdPtr<const T>
     template <typename U>
     requires std::convertible_to<U*, T*> && SafeUpcast<U, T>
-    ShrdPtr(const ShrdPtr<U>& other) noexcept : ptr_(other.ptr_), ref_count_(other.ref_count_) {
+    ShrdPtr(const ShrdPtr<U>& other) noexcept : ptr_(other.ptr_), control_(other.control_) {
         AddRef();
     }
 
@@ -57,7 +86,7 @@ public:
     requires std::convertible_to<U*, T*> && SafeUpcast<U, T>
     ShrdPtr(ShrdPtr<U>&& other) noexcept
         : ptr_(std::exchange(other.ptr_, nullptr)),
-          ref_count_(std::exchange(other.ref_count_, nullptr)) {}
+          control_(std::exchange(other.control_, nullptr)) {}
 
     ShrdPtr& operator=(ShrdPtr other) noexcept {
         Swap(other);
@@ -65,7 +94,7 @@ public:
     }
 
     ~ShrdPtr() noexcept {
-        RemoveRef();
+        shrd_ptr_detail::RemoveStrongRef<T>(control_, ptr_);
     }
 
     T& operator*() const noexcept {
@@ -82,7 +111,7 @@ public:
     explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
     std::size_t UseCount() const noexcept {
-        return ref_count_ != nullptr ? *ref_count_ : 0;
+        return control_ != nullptr ? control_->strong_count : 0;
     }
 
     // Перестать владеть объектом (он удалится, если мы были последними)
@@ -102,7 +131,7 @@ public:
 
     void Swap(ShrdPtr& other) noexcept {
         std::swap(ptr_, other.ptr_);
-        std::swap(ref_count_, other.ref_count_);
+        std::swap(control_, other.control_);
     }
 
     friend void swap(ShrdPtr& l, ShrdPtr& r) noexcept {
@@ -116,24 +145,16 @@ private:
     // ShrdPtr<Base> читает private-поля ShrdPtr<Derived> в конструкторах подтипизации
     template <typename U>
     friend class ShrdPtr;
+    template <typename U>
+    friend class WeakPtr;
 
     void AddRef() noexcept {
-        if (ref_count_ != nullptr)
-            ++(*ref_count_);
-    }
-
-    void RemoveRef() noexcept {
-        if (ref_count_ == nullptr)
-            return;
-        --(*ref_count_);
-        if (*ref_count_ == 0) {
-            delete ref_count_;
-            UnqPtr<T> owner(ptr_);
-        }
+        if (control_ != nullptr)
+            ++control_->strong_count;
     }
 
     T* ptr_ = nullptr;
-    std::size_t* ref_count_ = nullptr;
+    shrd_ptr_detail::ControlBlock* control_ = nullptr;
 };
 
 // ========== ShrdPtr<T[]> - разделяемое владение динамическим массивом ==========
@@ -144,13 +165,13 @@ public:
     using ElementType = T;  // для ShrdPtr<int[]> это int, а не int[]
     using Pointer = T*;
 
-    ShrdPtr() noexcept : ptr_(nullptr), ref_count_(nullptr) {}
-    ShrdPtr(std::nullptr_t) noexcept : ptr_(nullptr), ref_count_(nullptr) {}
+    ShrdPtr() noexcept : ptr_(nullptr), control_(nullptr) {}
+    ShrdPtr(std::nullptr_t) noexcept : ptr_(nullptr), control_(nullptr) {}
 
-    ShrdPtr(UnqPtr<T[]>&& owner) : ptr_(nullptr), ref_count_(nullptr) {
+    ShrdPtr(UnqPtr<T[]>&& owner) : ptr_(nullptr), control_(nullptr) {
         if (!owner)
             return;
-        ref_count_ = new std::size_t(1);
+        control_ = new shrd_ptr_detail::ControlBlock;
         ptr_ = owner.Release();
     }
 
@@ -160,13 +181,13 @@ public:
     template <typename U>
     ShrdPtr(U* ptr) = delete;  // Derived* и любой другой указатель - ошибка компиляции
 
-    ShrdPtr(const ShrdPtr& other) noexcept : ptr_(other.ptr_), ref_count_(other.ref_count_) {
+    ShrdPtr(const ShrdPtr& other) noexcept : ptr_(other.ptr_), control_(other.control_) {
         AddRef();
     }
 
     ShrdPtr(ShrdPtr&& other) noexcept
         : ptr_(std::exchange(other.ptr_, nullptr)),
-          ref_count_(std::exchange(other.ref_count_, nullptr)) {}
+          control_(std::exchange(other.control_, nullptr)) {}
 
     ShrdPtr& operator=(ShrdPtr other) noexcept {
         Swap(other);
@@ -174,7 +195,7 @@ public:
     }
 
     ~ShrdPtr() noexcept {
-        RemoveRef();
+        shrd_ptr_detail::RemoveStrongRef<T[]>(control_, ptr_);
     }
 
     // Границы не проверяются: размер массива ShrdPtr неизвестен
@@ -187,7 +208,7 @@ public:
     explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
     std::size_t UseCount() const noexcept {
-        return ref_count_ != nullptr ? *ref_count_ : 0;
+        return control_ != nullptr ? control_->strong_count : 0;
     }
 
     // Reset() и Reset(nullptr) - перестать владеть массивом
@@ -209,7 +230,7 @@ public:
 
     void Swap(ShrdPtr& other) noexcept {
         std::swap(ptr_, other.ptr_);
-        std::swap(ref_count_, other.ref_count_);
+        std::swap(control_, other.control_);
     }
 
     friend void swap(ShrdPtr& l, ShrdPtr& r) noexcept {
@@ -220,23 +241,15 @@ public:
     bool operator==(std::nullptr_t) const noexcept { return ptr_ == nullptr; }
 
 private:
-    void AddRef() noexcept {
-        if (ref_count_ != nullptr)
-            ++(*ref_count_);
-    }
+    friend class WeakPtr<T[]>;
 
-    void RemoveRef() noexcept {
-        if (ref_count_ == nullptr)
-            return;
-        --(*ref_count_);
-        if (*ref_count_ == 0) {
-            delete ref_count_;
-            UnqPtr<T[]> owner(ptr_);
-        }
+    void AddRef() noexcept {
+        if (control_ != nullptr)
+            ++control_->strong_count;
     }
 
     T* ptr_ = nullptr;
-    std::size_t* ref_count_ = nullptr;
+    shrd_ptr_detail::ControlBlock* control_ = nullptr;
 };
 
 // Фабричные функции (аналог std::make_shared)
